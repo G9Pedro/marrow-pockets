@@ -1,0 +1,201 @@
+namespace pockets
+
+priv const PID: u32 = 7u32
+
+priv fn h(name: str) -> u64 { content.id_hash_full(name) }
+
+priv fn item(name: str, meta: u32, count: u32) -> Held { Held { item: h(name), meta: meta, count: count } }
+
+priv fn details(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, name: str, meta: u32, most: u32, damage: u32, max_damage: u32) {
+    let none: [marrow.ItemEnchantment; 0] = []
+    let lore: [str; 0] = []
+    marrow.sim_set_item_details_for(s, h(name), meta,
+        marrow.sim_item_details_new(most, damage, max_damage, 0u64, 0u32, "", "", none, lore, "", "", lore))
+}
+
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s = marrow.sim_new()
+    for name in ["minecraft:leather_leggings", "minecraft:stone", "minecraft:ender_pearl", "minecraft:shulker_box", "minecraft:bundle"] {
+        let most: u32 = if name == "minecraft:stone" { 64u32 } else if name == "minecraft:ender_pearl" { 16u32 } else { 1u32 }
+        details(s, name, 0u32, most, 0u32, 0u32)
+    }
+    marrow.sim_add_tag(s, h("pockets:has_pockets"), resource.ResourceKey { bits: h("minecraft:leather_leggings") })
+    marrow.sim_add_tag(s, h("minecraft:shulker_boxes"), resource.ResourceKey { bits: h("minecraft:shulker_box") })
+    marrow.sim_add_tag(s, h("minecraft:bundles"), resource.ResourceKey { bits: h("minecraft:bundle") })
+    s
+}
+
+priv fn pants_with(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, list: [Held]) -> u32 {
+    provide { marrow.SimHost(s) } { write(0u32, list) ?? 0u32 }
+}
+
+priv fn inside(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, meta: u32) -> Vec<Held> {
+    provide { marrow.SimHost(s) } {
+        match read(meta) {
+            .Some(list) => list,
+            .None => Vec.new<Held>(),
+        }
+    }
+}
+
+/// Clicks `cursor` on `mine` in a slot and gives what the mod decided.
+priv fn click(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    mine: Held,
+    cursor: Held,
+    action: u8,
+) -> Option<marrow.ItemStackClickResult> {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.flags = marrow.EV_FLAG_ITEM_STACK_ON_ME
+    marrow.sim_set_event_context(s, ev)
+    let c: marrow.ItemStackClickContext = marrow.ItemStackClickContext {
+        self_item_hash: mine.item, self_meta_id: mine.meta, self_count: mine.count,
+        other_item_hash: cursor.item, other_meta_id: cursor.meta, other_count: cursor.count,
+        player_id: PID, container_id: 0i32, slot_index: 7i32, kind: marrow.STACK_CLICK_ON_ME, action: action,
+        flags: marrow.STACK_CLICK_FLAG_ALLOW_MOD | marrow.STACK_CLICK_FLAG_SELF_IN_SLOT,
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        marrow.sim_set_item_stack_click(mut st, .Some(c))
+    })
+    provide { marrow.SimHost(s) } { on_item_action() }
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.ItemStackClickResult>>(s,
+        |mut st: marrow.SimState| -> Option<marrow.ItemStackClickResult> { st.tooltip.stack_click_result })
+}
+
+priv fn right(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mine: Held, cursor: Held) -> Option<marrow.ItemStackClickResult> {
+    click(s, mine, cursor, marrow.CLICK_ACTION_SECONDARY)
+}
+
+test "a right click puts the stack in, and what does not fit stays on the cursor" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let got = right(s, item("minecraft:leather_leggings", 0u32, 1u32), item("minecraft:stone", 0u32, 40u32))
+    let first = got ?? marrow.ItemStackClickResult { self_item_hash: 0u64, self_meta_id: 0u32, self_count: 0u32, other_item_hash: 0u64, other_meta_id: 0u32, other_count: 9u32 }
+    assert first.self_count == 1u32 && first.other_count == 0u32 && first.other_item_hash == 0u64
+    assert inside(s, first.self_meta_id)[0u64].count == 40u32
+    // Sixteen pearls fill a pocket, so 24 units of room take six of them.
+    details(s, "minecraft:leather_leggings", first.self_meta_id, 1u32, 0u32, 75u32)
+    let more = right(s, item("minecraft:leather_leggings", first.self_meta_id, 1u32), item("minecraft:ender_pearl", 0u32, 16u32))
+    assert more.is_some()
+    if more is .Some(r) {
+        assert r.other_count == 10u32
+        let list = inside(s, r.self_meta_id)
+        assert list.len() == 2u64 && list[0u64].item == h("minecraft:ender_pearl") && list[0u64].count == 6u32
+        assert list[1u64].count == 40u32
+    }
+}
+
+test "an equal stack merges and comes to the front, and nothing is lost" {
+    let list: [Held; 2] = [item("minecraft:ender_pearl", 0u32, 3u32), item("minecraft:stone", 0u32, 60u32)]
+    let (next, taken) = inserted(list, item("minecraft:stone", 0u32, 10u32), 10u32, 64u32, false)
+    assert taken == 10u32 && next.len() == 3u64
+    assert next[0u64].item == h("minecraft:stone") && next[0u64].count == 6u32
+    assert next[1u64].count == 64u32 && next[2u64].count == 3u32
+}
+
+test "an empty cursor takes the front stack out" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let meta = pants_with(s, [item("minecraft:ender_pearl", 0u32, 3u32), item("minecraft:stone", 0u32, 5u32)])
+    let got = right(s, item("minecraft:leather_leggings", meta, 1u32), nothing())
+    assert got.is_some()
+    if got is .Some(r) {
+        assert r.other_item_hash == h("minecraft:ender_pearl") && r.other_count == 3u32
+        let list = inside(s, r.self_meta_id)
+        assert list.len() == 1u64 && list[0u64].count == 5u32
+    }
+}
+
+test "full pockets swallow the click and shulker boxes and left clicks are Minecraft's" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let meta = pants_with(s, [item("minecraft:stone", 0u32, 64u32)])
+    let mine = item("minecraft:leather_leggings", meta, 1u32)
+    let full = right(s, mine, item("minecraft:stone", 0u32, 5u32))
+    assert full.is_some()
+    if full is .Some(r) { assert r.self_meta_id == meta && r.other_count == 5u32 }
+    let empty = item("minecraft:leather_leggings", 0u32, 1u32)
+    assert right(s, empty, item("minecraft:shulker_box", 0u32, 1u32)).is_none()
+    assert right(s, empty, nothing()).is_none()
+    assert click(s, empty, item("minecraft:stone", 0u32, 5u32), marrow.CLICK_ACTION_PRIMARY).is_none()
+    // Two pairs in one stack would each get a copy.
+    assert right(s, item("minecraft:leather_leggings", 0u32, 2u32), item("minecraft:stone", 0u32, 5u32)).is_none()
+}
+
+test "a bundle does not take pants with something in them" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let meta = pants_with(s, [item("minecraft:stone", 0u32, 1u32)])
+    let bundle = item("minecraft:bundle", 0u32, 1u32)
+    let got = click(s, bundle, item("minecraft:leather_leggings", meta, 1u32), marrow.CLICK_ACTION_PRIMARY)
+    assert got.is_some()
+    if got is .Some(r) { assert r.other_meta_id == meta && r.other_count == 1u32 && r.self_count == 1u32 }
+    assert click(s, bundle, item("minecraft:leather_leggings", 0u32, 1u32), marrow.CLICK_ACTION_PRIMARY).is_none()
+}
+
+/// A player wearing pants with `damage` of 75, hit for `amount`. Gives the drops and equipment writes.
+priv fn hit(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, meta: u32, amount: f32) {
+    let victim: ai.EntityId = marrow.player_entity(PID)
+    marrow.sim_set_combat_info(s, marrow.CombatEventInfo {
+        attacker_id: 0u64, target_id: victim.bits, weapon_hash: 0u64, damage_in: amount, flags: 0u32,
+    })
+    provide { marrow.SimHost(s) } { on_combat_damage() }
+}
+
+priv fn wearing(damage: u32) -> (std.sync.Shared<std.sync.Mutex<marrow.SimState>>, u32) {
+    let s = world()
+    let _: ai.EntityId = marrow.sim_add_player(s, PID, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let meta = pants_with(s, [item("minecraft:stone", 0u32, 12u32)])
+    details(s, "minecraft:leather_leggings", meta, 1u32, damage, 75u32)
+    marrow.sim_set_entity_item(s, marrow.player_entity(PID), marrow.ENTITY_ARMOR_LEGS, stack(item("minecraft:leather_leggings", meta, 1u32)))
+    (s, meta)
+}
+
+priv fn equipped(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 { st.wearables.equip_writes.len() })
+}
+
+test "a hit that may break the pants throws their contents out first, once" {
+    let (s, meta) = wearing(74u32)
+    defer marrow.sim_close(move s)
+    hit(s, meta, 3.0f32)
+    hit(s, meta, 3.0f32)
+    assert equipped(s) == 1u64
+    let drops = marrow.sim_dropped_items_ex(s)
+    assert drops.len() == 1u64 && drops[0u64].stack.amount == 12i64
+}
+
+test "a hit the pants survive leaves them alone" {
+    let (s, meta) = wearing(10u32)
+    defer marrow.sim_close(move s)
+    hit(s, meta, 8.0f32)
+    assert equipped(s) == 0u64 && marrow.sim_dropped_items_ex(s).len() == 0u64
+    assert may_break(1u32, 1.0f32) && !may_break(2u32, 2.0f32) && may_break(4u32, 8.0f32)
+}
+
+test "pants destroyed on the ground leave their contents, and despawned ones do not" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let meta = pants_with(s, [item("minecraft:stone", 0u32, 12u32)])
+    let ev: marrow.ItemLostEvent = marrow.ItemLostEvent {
+        entity: ai.ENTITY_NULL, dim: 0i32, x: 0.0f64, y: 64.0f64, z: 0.0f64, reason: marrow.ITEM_LOST_AGE,
+        thrower_hi: 0u64, thrower_lo: 0u64, item_hash: h("minecraft:leather_leggings"), count: 1u32, meta_id: meta,
+    }
+    provide { marrow.SimHost(s) } { on_item_lost(ev) }
+    assert marrow.sim_dropped_items_ex(s).len() == 0u64
+    let burnt: marrow.ItemLostEvent = ev
+    burnt.reason = marrow.ITEM_LOST_DAMAGE
+    provide { marrow.SimHost(s) } { on_item_lost(burnt) }
+    assert marrow.sim_dropped_items_ex(s).len() == 1u64
+}
+
+test "filled pockets get a blue fill bar on the icon" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } { on_init() }
+    let marks: Vec<marrow.ItemMark> = marrow.sim_item_marks(s)
+    assert marks.len() == 1u64
+    assert marks[0u64].target_hash == content.id_hash_full("pockets:has_pockets")
+    assert (marks[0u64].flags & marrow.ITEM_MARK_FLAG_BAR_CONTAINER) != 0u32
+    assert (marks[0u64].flags & marrow.ITEM_MARK_FLAG_TARGET_TAG) != 0u32
+}

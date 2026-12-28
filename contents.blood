@@ -1,0 +1,149 @@
+namespace pockets
+
+// What is in the pockets. It is kept in the leggings' own `minecraft:container` component.
+
+/// Most stacks in one pair. A full pair holds 64 units, so it never needs more.
+pub const SLOTS: u64 = 64u64
+
+/// The room in a pair of pockets, counted as a bundle counts it.
+pub const ROOM: u32 = 64u32
+
+/// One stack.
+@derive(Copy, Eq)
+pub struct Held {
+    pub item: u64
+    pub meta: u32
+    pub count: u32
+}
+
+pub fn nothing() -> Held { Held { item: 0u64, meta: 0u32, count: 0u32 } }
+
+pub fn stack(h: Held) -> marrow.StackHandle {
+    marrow.StackHandle { key: resource.ResourceKey { bits: h.item }, amount: h.count.to_i64(), aux_val: h.meta.to_u64() }
+}
+
+pub fn held_of(s: marrow.StackHandle) -> Held {
+    if marrow.stack_handle_is_empty(s) { return nothing() }
+    Held { item: s.key.bits, meta: (s.aux_val & 0xFFFF_FFFFu64).to_u32(), count: s.amount.to_u32() }
+}
+
+/// Whether the item is in the tag `tag`.
+pub fn tagged(item: u64, tag: str) -> bool needs { marrow.Data } {
+    item != 0u64 && marrow.stack_has_tag(stack(Held { item: item, meta: 0u32, count: 1u32 }), tag)
+}
+
+pub fn has_pockets(item: u64) -> bool needs { marrow.Data } { tagged(item, "pockets:has_pockets") }
+
+/// Upstream's blacklist, and shulker boxes, which Minecraft never nests.
+pub fn allowed(item: u64) -> bool needs { marrow.Data } {
+    !tagged(item, "pockets:pocket_blacklist") && !tagged(item, "minecraft:shulker_boxes")
+}
+
+/// The stacks inside `meta`, the first one in front. `.None` when they cannot all be read, so that
+/// nothing is ever written over items this mod has not seen.
+pub fn read(meta: u32) -> Option<Vec<Held>> needs { marrow.WorldRead } {
+    let out: Vec<Held> = Vec.new<Held>()
+    if meta == 0u32 { return .Some(out) }
+    let empty: marrow.ContainerSlot = marrow.ContainerSlot {
+        slot: 0u16, flags: 0u16, count: 0u32, item_hash: 0u64, meta_id: 0u32, damage: 0u32, max_damage: 0u32, pad0: 0u32,
+    }
+    let buf: [marrow.ContainerSlot; 64] = [empty; 64]
+    let total: u32 = marrow.WorldRead.item_container_slots(meta, 0u32, mut buf)
+    if total.to_u64() > SLOTS { return .None }
+    if marrow.WorldRead.item_container_info(meta) is .Some(info) {
+        if info.non_empty_count > total { return .None }
+    }
+    for i in 0u32..total {
+        let c: marrow.ContainerSlot = buf[i.to_u64()]
+        if c.meta_id == 0xFFFF_FFFFu32 || c.item_hash == 0u64 || c.count == 0u32 { return .None }
+        out.push(Held { item: c.item_hash, meta: c.meta_id, count: c.count })
+    }
+    .Some(out)
+}
+
+/// The meta of `base` holding `list`, or `.None` when Minecraft cannot store it.
+pub fn write(base: u32, list: [Held]) -> Option<u32> needs { marrow.WorldWrite } {
+    let empty: marrow.ContainerSlot = marrow.ContainerSlot {
+        slot: 0u16, flags: 0u16, count: 0u32, item_hash: 0u64, meta_id: 0u32, damage: 0u32, max_damage: 0u32, pad0: 0u32,
+    }
+    let buf: [marrow.ContainerSlot; 64] = [empty; 64]
+    if list.len() > SLOTS { return .None }
+    for i in 0u64..list.len() {
+        buf[i] = marrow.ContainerSlot {
+            slot: i.to_u16(), flags: 0u16, count: list[i].count, item_hash: list[i].item, meta_id: list[i].meta,
+            damage: 0u32, max_damage: 0u32, pad0: 0u32,
+        }
+    }
+    let meta: u32 = marrow.WorldWrite.component_set_container(base, buf[0u64..list.len()])
+    if meta == 0xFFFF_FFFFu32 { return .None }
+    .Some(meta)
+}
+
+pub fn max_stack(item: u64, meta: u32) -> Option<u32> needs { marrow.WorldRead } {
+    let .Some(d) = marrow.WorldRead.item_details_for(item, meta) else { return .None }
+    if d.max_stack == 0u32 { return .None }
+    .Some(d.max_stack)
+}
+
+/// The room one item takes. `depth` stops at Minecraft's own nesting limit.
+pub fn weight(item: u64, meta: u32, depth: u32) -> Option<u32> needs { marrow.WorldRead, marrow.Data } {
+    if depth > 8u32 { return .None }
+    let .Some(most) = max_stack(item, meta) else { return .None }
+    let share: u32 = if most >= ROOM { 1u32 } else { ROOM / most }
+    if has_pockets(item) {
+        let .Some(inside) = occupancy(meta, depth + 1u32) else { return .None }
+        return .Some(share + inside)
+    }
+    if tagged(item, "minecraft:bundles") {
+        let .Some(inside) = occupancy(meta, depth + 1u32) else { return .None }
+        return .Some(4u32 + inside)
+    }
+    // A hive with bees fills a pocket. Marrow cannot see the bees, so any hive with data counts.
+    if meta != 0u32 && (item == content.id_hash_full("minecraft:beehive") || item == content.id_hash_full("minecraft:bee_nest")) {
+        return .Some(ROOM)
+    }
+    .Some(share)
+}
+
+/// The room taken inside `meta`.
+pub fn occupancy(meta: u32, depth: u32) -> Option<u32> needs { marrow.WorldRead, marrow.Data } {
+    let .Some(list) = read(meta) else { return .None }
+    let sum: u32 = 0u32
+    for i in 0u64..list.len() {
+        let .Some(w) = weight(list[i].item, list[i].meta, depth) else { return .None }
+        sum += w * list[i].count
+    }
+    .Some(sum)
+}
+
+/// `list` with up to `count` of `add` in front, merged with an equal stack. Gives how many went in.
+/// Bundles never merge.
+pub fn inserted(list: [Held], add: Held, count: u32, most: u32, bundle: bool) -> (Vec<Held>, u32) {
+    let out: Vec<Held> = Vec.new<Held>()
+    let at: u64 = list.len()
+    if !bundle {
+        for i in 0u64..list.len() {
+            if list[i].item == add.item && list[i].meta == add.meta && list[i].count < most {
+                at = i
+                break
+            }
+        }
+    }
+    let merged: u32 = if at < list.len() {
+        let space: u32 = most - list[at].count
+        if count < space { count } else { space }
+    } else { 0u32 }
+    let rest: u32 = count - merged
+    let entries: u64 = list.len() + (if rest > 0u32 { 1u64 } else { 0u64 })
+    let taken: u32 = if entries > SLOTS { merged } else { count }
+    if rest > 0u32 && entries <= SLOTS {
+        out.push(Held { item: add.item, meta: add.meta, count: rest })
+    }
+    if at < list.len() {
+        out.push(Held { item: add.item, meta: add.meta, count: list[at].count + merged })
+    }
+    for i in 0u64..list.len() {
+        if i != at { out.push(list[i]) }
+    }
+    (out, taken)
+}

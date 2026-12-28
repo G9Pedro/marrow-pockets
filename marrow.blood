@@ -1,0 +1,21 @@
+// Unofficial Marrow port of Pockets (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "pockets"
+    name: "Pockets (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Gives leather pants pockets to store items in. Unofficial Marrow port of Pockets."
+    side: .Both
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "apace100 (Apace, upstream)"]
+    icon: "assets/pockets/icon.png"
+    repo: "https://github.com/G9Pedro/marrow-pockets"
+    homepage: "https://github.com/G9Pedro/marrow-pockets"
+    issues: "https://github.com/G9Pedro/marrow-pockets/issues"
+    caps: [.WorldRead, .WorldWrite, .Assets, .Hud]
+    hooks: [.Init, .ItemAction, .CombatDamage, .ServerTick, .ItemLost, .ItemTooltip]
+    stack_clicks: ["#pockets:has_pockets", "#minecraft:bundles"]
+    deps: []
+}

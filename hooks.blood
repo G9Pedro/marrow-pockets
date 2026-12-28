@@ -1,0 +1,198 @@
+namespace pockets
+
+priv fn sound(pid: u32, name: str) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(info) = marrow.WorldRead.entity_get(marrow.player_entity(pid)) else { return }
+    marrow.WorldWrite.play_sound(content.id_hash_full(name), 0u64, marrow.Core.event_context().dim, info.pos, 0.8f32, 1.0f32, 0u16)
+}
+
+priv fn result(slot: Held, cursor: Held) -> bool needs { marrow.WorldWrite } {
+    marrow.WorldWrite.item_stack_click_set_result(slot.item, slot.meta, slot.count, cursor.item, cursor.meta, cursor.count)
+}
+
+/// Whether the pockets of this stack hold anything, or might.
+priv fn filled(h: Held) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if !has_pockets(h.item) { return false }
+    match read(h.meta) {
+        .Some(list) => list.len() > 0u64,
+        .None => true,
+    }
+}
+
+/// A right click on pockets in a slot.
+priv fn pocket_click(c: marrow.ItemStackClickContext, pants: Held, cursor: Held) needs {
+    marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data,
+} {
+    // More than one pair in a stack would copy what is put in to every pair.
+    if pants.count != 1u32 { return }
+    let .Some(list) = read(pants.meta) else { return }
+    if cursor.count == 0u32 {
+        // With nothing inside, Minecraft picks the pants up as always.
+        if list.len() == 0u64 { return }
+        let rest: Vec<Held> = Vec.new<Held>()
+        for i in 1u64..list.len() { rest.push(list[i]) }
+        let .Some(meta) = write(pants.meta, rest.view_of()) else { return }
+        if result(Held { item: pants.item, meta: meta, count: 1u32 }, list[0u64]) {
+            sound(c.player_id, "minecraft:item.bundle.remove_one")
+        }
+        return
+    }
+    if !allowed(cursor.item) { return }
+    let .Some(used) = occupancy(pants.meta, 0u32) else { return }
+    let .Some(one) = weight(cursor.item, cursor.meta, 0u32) else { return }
+    let fits: u32 = if used < ROOM { (ROOM - used) / one } else { 0u32 }
+    let count: u32 = if cursor.count < fits { cursor.count } else { fits }
+    if count == 0u32 {
+        // Full: the click does nothing, so the stacks do not swap places.
+        let _: bool = result(pants, cursor)
+        return
+    }
+    let .Some(most) = max_stack(cursor.item, cursor.meta) else { return }
+    let (next, taken) = inserted(list.view_of(), cursor, count, most, tagged(cursor.item, "minecraft:bundles"))
+    let .Some(meta) = write(pants.meta, next.view_of()) else { return }
+    let left: u32 = cursor.count - taken
+    let remainder: Held = if left == 0u32 { nothing() } else { Held { item: cursor.item, meta: cursor.meta, count: left } }
+    if result(Held { item: pants.item, meta: meta, count: 1u32 }, remainder) && taken > 0u32 {
+        sound(c.player_id, "minecraft:item.bundle.insert")
+    }
+}
+
+/// Upstream's blue bar on the icon of filled pockets, 64 units full. Minecraft fills it as a bundle.
+pub fn on_init() needs { marrow.Ui } {
+    let marks: [marrow.ItemMark; 1] = [marrow.item_mark_container_bar(
+        content.id_hash_full("pockets:has_pockets"), 0u64, 1u16, 0x6666_FFFFu32, marrow.ITEM_MARK_FLAG_TARGET_TAG)]
+    let _: bool = marrow.Ui.set_item_marks(marks)
+}
+
+/// Clicks of one stack on another in an inventory.
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if (ev.flags & (marrow.EV_FLAG_ITEM_STACK_ON_ME | marrow.EV_FLAG_ITEM_STACK_ON_OTHER)) == 0u32 { return }
+    let .Some(c) = marrow.WorldWrite.item_stack_click_context() else { return }
+    if (c.flags & marrow.STACK_CLICK_FLAG_ALLOW_MOD) == 0u16 { return }
+    let mine: Held = Held { item: c.self_item_hash, meta: c.self_meta_id, count: c.self_count }
+    let other: Held = if c.other_count == 0u32 { nothing() } else {
+        Held { item: c.other_item_hash, meta: c.other_meta_id, count: c.other_count }
+    }
+    // A bundle never takes pants with something in them.
+    if tagged(mine.item, "minecraft:bundles") {
+        if c.action == marrow.CLICK_ACTION_PRIMARY && filled(other) {
+            let _: bool = result(mine, other)
+        }
+        return
+    }
+    if c.kind == marrow.STACK_CLICK_ON_ME && c.action == marrow.CLICK_ACTION_SECONDARY && has_pockets(mine.item) {
+        pocket_click(c, mine, other)
+    }
+}
+
+/// Throws the stacks on the ground. Gives back the ones Minecraft refused.
+priv fn spill(dim: i32, pos: marrow.Vec3d, list: [Held]) -> Vec<Held> needs { marrow.WorldWrite } {
+    let refused: Vec<Held> = Vec.new<Held>()
+    for i in 0u64..list.len() {
+        let x: f64 = ((i % 3u64).to_f64() - 1.0f64) * 0.1f64
+        let z: f64 = ((i / 3u64 % 3u64).to_f64() - 1.0f64) * 0.1f64
+        if !marrow.WorldWrite.drop_item_ex(dim, pos, marrow.Vec3d { x: x, y: 0.2f64, z: z }, stack(list[i]), 40i32) {
+            refused.push(list[i])
+        }
+    }
+    refused
+}
+
+/// Damage that goes past armor and so cannot break it.
+priv fn past_armor(kind: u64) -> bool {
+    let names: [str; 12] = [
+        "fall", "drown", "starve", "magic", "wither", "freeze", "in_wall", "fly_into_wall", "out_of_world",
+        "cramming", "dry_out", "ender_pearl",
+    ]
+    for i in 0u64..names.len() {
+        if kind == content.id_hash_full("minecraft:${names[i]}") { return true }
+    }
+    false
+}
+
+/// The pairs emptied in the last ticks. The game may still show the old contents for a moment.
+pub struct State {
+    pub emptied: Vec<Emptied>
+}
+
+@derive(Copy)
+pub struct Emptied {
+    pub player: u32
+    pub meta: u32
+    pub ticks: u32
+}
+
+/// Whether the durability left may not last this hit. Armor wears by a quarter of the damage, and
+/// Hard difficulty adds a half.
+pub fn may_break(left: u32, damage: f32) -> bool {
+    let hit: f32 = damage * 1.5f32 / 4.0f32
+    let wear: u32 = if hit <= 1.0f32 { 1u32 } else { hit.to_u32() + 1u32 }
+    left <= wear
+}
+
+/// Marrow does not say when a Minecraft item breaks, so the pockets of pants that the next hit can
+/// break are emptied before it.
+pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let info: marrow.CombatEventInfo = marrow.Core.combat_info()
+    if info.damage_in <= 0.0f32 { return }
+    let victim: ai.EntityId = ai.EntityId { bits: info.target_id }
+    let .Some(pid) = marrow.entity_player_id(victim) else { return }
+    let pants: Held = held_of(marrow.WorldRead.entity_item(victim, marrow.ENTITY_ARMOR_LEGS))
+    if pants.count != 1u32 || pants.meta == 0u32 || !has_pockets(pants.item) { return }
+    let .Some(d) = marrow.WorldRead.item_details_for(pants.item, pants.meta) else { return }
+    if d.max_damage == 0u32 || d.damage >= d.max_damage || !may_break(d.max_damage - d.damage, info.damage_in) { return }
+    if marrow.WorldRead.combat_damage_extra() is .Some(extra) {
+        if past_armor(extra.damage_type_hash) { return }
+    }
+    let .Some(list) = read(pants.meta) else { return }
+    if list.len() == 0u64 { return }
+    let .Some(entity) = marrow.WorldRead.entity_get(victim) else { return }
+    let lease = marrow.state_claim_server<std.Box<State>>() { std.Box.new<State>(State { emptied: Vec.new<Emptied>() }) }
+    let .Some(held) = lease else { return }
+    defer marrow.state_release<std.Box<State>>(move held)
+    let sl: [State] = std.Box.view_of_mut<State>(mut held.value)
+    for i in 0u64..sl[0u64].emptied.len() {
+        if sl[0u64].emptied[i].player == pid && sl[0u64].emptied[i].meta == pants.meta { return }
+    }
+    let .Some(meta) = write(pants.meta, []) else { return }
+    // The pants are emptied first: what is not thrown out then is never in two places.
+    if !marrow.WorldWrite.entity_equip_set(victim, marrow.ENTITY_ARMOR_LEGS, pants.item, meta, 1u32) { return }
+    sl[0u64].emptied.push(Emptied { player: pid, meta: pants.meta, ticks: 2u32 })
+    let dim: i32 = marrow.Core.event_context().dim
+    let refused: Vec<Held> = spill(dim, marrow.Vec3d { x: entity.pos.x, y: entity.pos.y + 1.0f64, z: entity.pos.z }, list.view_of())
+    for i in 0u64..refused.len() {
+        let _: bool = marrow.WorldWrite.player_give(pid, refused[i].item, refused[i].meta, refused[i].count)
+    }
+    sound(pid, "minecraft:item.bundle.drop_contents")
+}
+
+pub fn on_server_tick() needs { marrow.Core } {
+    let lease = marrow.state_claim_server<std.Box<State>>() { std.Box.new<State>(State { emptied: Vec.new<Emptied>() }) }
+    let .Some(held) = lease else { return }
+    defer marrow.state_release<std.Box<State>>(move held)
+    let sl: [State] = std.Box.view_of_mut<State>(mut held.value)
+    let i: u64 = 0u64
+    while i < sl[0u64].emptied.len() {
+        if sl[0u64].emptied[i].ticks <= 1u32 {
+            let _: Emptied = sl[0u64].emptied.swap_remove(i) catch { std.NotFound { .. } => return }
+        } else {
+            sl[0u64].emptied[i].ticks -= 1u32
+            i += 1u64
+        }
+    }
+}
+
+/// Pants destroyed on the ground leave their contents behind, as a shulker box does.
+pub fn on_item_lost(ev: marrow.ItemLostEvent) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if ev.reason != marrow.ITEM_LOST_DAMAGE || !has_pockets(ev.item_hash) { return }
+    let .Some(list) = read(ev.meta_id) else { return }
+    let _: Vec<Held> = spill(ev.dim, marrow.Vec3d { x: ev.x, y: ev.y, z: ev.z }, list.view_of())
+}
+
+/// The line that says how full the pockets are.
+pub fn on_item_tooltip() needs { marrow.Ui, marrow.WorldRead, marrow.Data } {
+    let .Some(c) = marrow.Ui.tooltip_context() else { return }
+    if c.kind != marrow.TOOLTIP_KIND_LINES || !has_pockets(c.item_hash) { return }
+    let .Some(used) = occupancy(c.meta_id, 0u32) else { return }
+    let _: bool = marrow.Ui.tooltip_add_line("$used/64", 0xAAAA_AAFFu32, 0u8)
+}
